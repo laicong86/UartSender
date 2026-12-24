@@ -49,9 +49,26 @@ from tkinter import ttk, filedialog, messagebox, font as tkfont
 import winutil
 
 APP_NAME = "UartSender"
+APP_VERSION = "v1.1.0"
 APP_TITLE = "UartSender · 命令发送器"
 PANE_COUNT = 5
 CFG_VERSION = 2
+
+# 左右分栏（左侧注释树 / 右侧脚本区）的尺寸约束
+DEFAULT_LEFT_W = 252
+MIN_LEFT_W = 150
+MIN_CENTER_W = 260
+SASH_W = 8
+LEFT_PAD_X = 8
+CENTER_PAD_R = 6
+RIGHT_PAD_X = 10
+
+# 间隔单位：ms / s，设置窗口里可选
+UNIT_CHOICES = ["ms", "s"]
+LINE_LIMITS = {"ms": (0, 60000), "s": (0, 60)}
+CHAR_LIMITS = {"ms": (0, 5000), "s": (0, 5)}
+LINE_INCREMENTS = {"ms": 1, "s": 0.1}
+CHAR_INCREMENTS = {"ms": 1, "s": 0.01}
 
 NEWLINE_CHOICES = [
     ("CRLF  (\\r\\n)", "CRLF"),
@@ -66,8 +83,11 @@ METHOD_CHOICES = [
 ]
 
 DEFAULT_CFG = {
-    "line_interval": 200,      # 行间隔 ms
-    "char_interval": 10,       # 字符间隔 ms
+    "line_interval": 200,      # 行间隔，单位由 line_unit 决定
+    "line_unit": "ms",         # 行间隔单位：ms | s
+    "char_interval": 10,       # 字符间隔，单位由 char_unit 决定
+    "char_unit": "ms",         # 字符间隔单位：ms | s
+    "left_width": DEFAULT_LEFT_W,  # 左侧注释区宽度（拖动中间分隔条调整）
     "newline": "CRLF",         # 每行结尾发送的换行符
     "send_method": "message",  # message | input
     "focus_mode": "keep",      # none=不切换 | temp=临时切前台(发完切回) | keep=保持在前台
@@ -98,8 +118,109 @@ MAX_RECENT = 10
 
 # ##>n 指令行（n = 0..4），发送时用来切换目标窗口
 DIR_RE = re.compile(r"^\s*##>\s*(\d+)\s*(.*)$")
-# 注释分组标题：形如 #======测试1==== ，# 后面跟 1 个或多个 =
-GROUP_RE = re.compile(r"^\s*#\s*=+")
+# 注释分组标题：以 # 的个数决定层级（#=一级，##=二级，###=三级…），= 的个数任意
+GROUP_RE = re.compile(r"^\s*(#+)\s*=+")
+
+
+def normalize_unit(unit) -> str:
+    return unit if unit in UNIT_CHOICES else "ms"
+
+
+def interval_to_ms(value, unit) -> float:
+    """把「数值 + 单位」换算成毫秒，供发送线程使用。"""
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        val = 0.0
+    val = max(0.0, val)
+    return val * 1000.0 if normalize_unit(unit) == "s" else val
+
+
+def format_number(value) -> str:
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        val = 0.0
+    if abs(val - round(val)) < 1e-9:
+        return str(int(round(val)))
+    return ("%.6f" % val).rstrip("0").rstrip(".")
+
+
+def format_interval(value, unit) -> str:
+    return f"{format_number(value)}{normalize_unit(unit)}"
+
+
+def convert_interval_value(text, old_unit, new_unit, limits):
+    """切换单位时把界面上的数值换算过去（200ms ↔ 0.2s）。"""
+    old_unit, new_unit = normalize_unit(old_unit), normalize_unit(new_unit)
+    try:
+        val = float(text)
+    except (TypeError, ValueError):
+        return text
+    if old_unit == new_unit:
+        return format_number(val)
+    if old_unit == "ms" and new_unit == "s":
+        val /= 1000.0
+    elif old_unit == "s" and new_unit == "ms":
+        val *= 1000.0
+    lo, hi = limits[new_unit]
+    val = max(float(lo), min(float(hi), val))
+    if abs(val - round(val)) < 1e-9:
+        return str(int(round(val)))
+    return ("%.6f" % val).rstrip("0").rstrip(".")
+
+
+def build_comment_tree(entries):
+    """把注释行按 `#` 个数组织成多级树。
+
+    entries: [(pane, lineno, text), ...]，按文档顺序（同一栏内按行号递增）。
+    返回 (roots, flat)：roots 为顶层节点列表，每个节点含
+    kind(group/item)、pane、line、text、level、children。
+
+    层级规则：
+      * `#===` 为一级，`##====` 为二级，依此类推（# 的个数 = 层级，= 的个数不限）；
+      * 子节点挂到最近的、层级更浅的上级下；
+      * 找不到上级（例如一上来就是 `##===`）时作为顶层节点，不会丢；
+      * 层级跳跃（一级下直接出现三级）时挂到最近的一级下。
+    """
+    roots = []
+    flat = []
+    stack = []
+    cur_pane = None
+    for pane, ln, text in entries:
+        s = text.strip()
+        flat.append((pane, ln, s))
+        if pane != cur_pane:
+            cur_pane = pane
+            stack = []
+        m = GROUP_RE.match(s)
+        if m:
+            level = len(m.group(1))
+            # 只保留比当前层级浅的上级；同级/更深的旧标题先弹栈
+            while stack and stack[-1]["level"] >= level:
+                stack.pop()
+            node = {"kind": "group", "pane": pane, "line": ln, "text": s,
+                    "level": level, "children": []}
+            parent = stack[-1] if stack else None
+            (parent["children"] if parent else roots).append(node)
+            stack.append(node)
+        else:
+            node = {"kind": "item", "pane": pane, "line": ln, "text": s,
+                    "level": 0, "children": []}
+            parent = stack[-1] if stack else None
+            (parent["children"] if parent else roots).append(node)
+    return roots, flat
+
+
+def count_tree_items(node) -> int:
+    """统计节点下所有注释条目（不含分组标题本身）的数量。"""
+    total = 0
+    for child in node["children"]:
+        if child["kind"] == "item":
+            total += 1
+        else:
+            total += count_tree_items(child)
+    return total
 
 BG = "#f4f5f7"
 PANEL = "#ffffff"
@@ -187,6 +308,21 @@ def load_config() -> dict:
     if cfg.get("display_mode") not in (MODE_SPLIT, MODE_SINGLE):
         cfg["display_mode"] = MODE_SPLIT
 
+    # 间隔单位（旧配置没有这两个字段 → 视为 ms，数值无需换算）
+    for value_key, unit_key in (("line_interval", "line_unit"),
+                                ("char_interval", "char_unit")):
+        cfg[unit_key] = normalize_unit(cfg.get(unit_key))
+        try:
+            val = max(0.0, float(cfg.get(value_key, DEFAULT_CFG[value_key])))
+        except (TypeError, ValueError):
+            val = float(DEFAULT_CFG[value_key])
+        cfg[value_key] = int(round(val)) if abs(val - round(val)) < 1e-9 else round(val, 6)
+    try:
+        left_w = int(float(cfg.get("left_width", DEFAULT_LEFT_W)))
+    except (TypeError, ValueError):
+        left_w = DEFAULT_LEFT_W
+    cfg["left_width"] = max(MIN_LEFT_W, min(left_w, 1200))
+
     # v2：一次性把老的默认值升级成"原样显示 + 始终置顶 + 保持前台"
     try:
         old_ver = int(data.get("cfg_version", 1)) if data else CFG_VERSION
@@ -252,8 +388,10 @@ class SettingsDialog(tk.Toplevel):
         body = tk.Frame(self, bg=BG, padx=18, pady=12)
         body.pack(fill="both", expand=True)
 
-        self.v_line = tk.StringVar(value=str(cfg["line_interval"]))
-        self.v_char = tk.StringVar(value=str(cfg["char_interval"]))
+        self.v_line = tk.StringVar(value=format_number(cfg.get("line_interval", 0)))
+        self.v_line_unit = tk.StringVar(value=normalize_unit(cfg.get("line_unit")))
+        self.v_char = tk.StringVar(value=format_number(cfg.get("char_interval", 0)))
+        self.v_char_unit = tk.StringVar(value=normalize_unit(cfg.get("char_unit")))
         self.v_nl = tk.StringVar(value=self._label_of(NEWLINE_CHOICES, cfg["newline"]))
         self.v_method = tk.StringVar(value=self._label_of(METHOD_CHOICES, cfg["send_method"]))
         self.v_focus = tk.StringVar(value=cfg.get("focus_mode", FOCUS_TEMP))
@@ -279,9 +417,13 @@ class SettingsDialog(tk.Toplevel):
         tk.Label(body, text="发送节奏", bg=BG, fg=TXT, font=master.font_bold).grid(
             row=row, column=0, columnspan=2, sticky="w", pady=(0, 6))
         row += 1
-        self._spin_row(body, row, "行间隔 (ms)", self.v_line, 0, 60000)
+        self.line_spin, self.line_unit_box = self._spin_row(
+            body, row, "行间隔", self.v_line, self.v_line_unit,
+            LINE_LIMITS, LINE_INCREMENTS)
         row += 1
-        self._spin_row(body, row, "字符间隔 (ms)", self.v_char, 0, 5000)
+        self.char_spin, self.char_unit_box = self._spin_row(
+            body, row, "字符间隔", self.v_char, self.v_char_unit,
+            CHAR_LIMITS, CHAR_INCREMENTS)
         row += 1
         tk.Label(body, text="每行结尾换行符", bg=BG, fg=TXT, font=master.font).grid(
             row=row, column=0, sticky="w", pady=6)
@@ -365,13 +507,46 @@ class SettingsDialog(tk.Toplevel):
                 return value
         return fallback
 
-    def _spin_row(self, parent, row, text, var, lo, hi):
+    def _spin_row(self, parent, row, text, var, unit_var, limits, increments):
         tk.Label(parent, text=text, bg=BG, fg=TXT, font=self.app.font).grid(
             row=row, column=0, sticky="w", pady=4)
-        sp = tk.Spinbox(parent, from_=lo, to=hi, textvariable=var, width=10,
+        box = tk.Frame(parent, bg=BG)
+        box.grid(row=row, column=1, sticky="w", pady=4)
+        unit = normalize_unit(unit_var.get())
+        lo, hi = limits[unit]
+        sp = tk.Spinbox(box, from_=lo, to=hi, increment=increments[unit],
+                        textvariable=var, width=9,
                         font=self.app.font, justify="right")
-        sp.grid(row=row, column=1, sticky="w", pady=4)
-        return sp
+        sp.pack(side="left")
+        cb = ttk.Combobox(box, textvariable=unit_var, values=UNIT_CHOICES,
+                          state="readonly", width=4)
+        cb.pack(side="left", padx=(6, 0))
+        sp._last_unit = unit
+
+        def on_unit(_event=None):
+            new_unit = normalize_unit(unit_var.get())
+            old_unit = getattr(sp, "_last_unit", new_unit)
+            text = var.get()
+            if new_unit != old_unit:
+                text = convert_interval_value(text, old_unit, new_unit, limits)
+                sp._last_unit = new_unit
+            lo2, hi2 = limits[new_unit]
+            # 先改范围再回填数值：Tk Spinbox 在改 from/to/increment 时会把
+            # 当前值按旧 increment 取整，先 set 会把 0.015s 之类的小数抹掉
+            sp.configure(from_=lo2, to=hi2, increment=increments[new_unit])
+            var.set(text)
+
+        cb.bind("<<ComboboxSelected>>", on_unit)
+        return sp, cb
+
+    @staticmethod
+    def _set_interval_row(sp, var, unit_var, value, unit, limits, increments):
+        unit = normalize_unit(unit)
+        unit_var.set(unit)
+        lo, hi = limits[unit]
+        sp.configure(from_=lo, to=hi, increment=increments[unit])
+        sp._last_unit = unit
+        var.set(format_number(value))
 
     def _preview_opacity(self, _value=None):
         try:
@@ -394,8 +569,12 @@ class SettingsDialog(tk.Toplevel):
         self.geometry(f"+{x}+{y}")
 
     def _reset(self):
-        self.v_line.set(str(DEFAULT_CFG["line_interval"]))
-        self.v_char.set(str(DEFAULT_CFG["char_interval"]))
+        self._set_interval_row(self.line_spin, self.v_line, self.v_line_unit,
+                               DEFAULT_CFG["line_interval"], DEFAULT_CFG["line_unit"],
+                               LINE_LIMITS, LINE_INCREMENTS)
+        self._set_interval_row(self.char_spin, self.v_char, self.v_char_unit,
+                               DEFAULT_CFG["char_interval"], DEFAULT_CFG["char_unit"],
+                               CHAR_LIMITS, CHAR_INCREMENTS)
         self.v_nl.set(self._label_of(NEWLINE_CHOICES, DEFAULT_CFG["newline"]))
         self.v_method.set(self._label_of(METHOD_CHOICES, DEFAULT_CFG["send_method"]))
         self.v_focus.set(DEFAULT_CFG["focus_mode"])
@@ -409,14 +588,27 @@ class SettingsDialog(tk.Toplevel):
 
     def _ok(self):
         try:
-            line = int(float(self.v_line.get()))
-            char = int(float(self.v_char.get()))
+            line = float(self.v_line.get())
+            char = float(self.v_char.get())
         except ValueError:
-            messagebox.showwarning("设置", "间隔必须是数字（毫秒）。", parent=self)
+            messagebox.showwarning("设置", "间隔必须是数字。", parent=self)
             return
+        if line < 0 or char < 0:
+            messagebox.showwarning("设置", "间隔不能为负数。", parent=self)
+            return
+        line_unit = normalize_unit(self.v_line_unit.get())
+        char_unit = normalize_unit(self.v_char_unit.get())
+        line_lo, line_hi = LINE_LIMITS[line_unit]
+        char_lo, char_hi = CHAR_LIMITS[char_unit]
+        line = max(float(line_lo), min(float(line_hi), line))
+        char = max(float(char_lo), min(float(char_hi), char))
         self.cfg.update({
-            "line_interval": max(0, min(line, 60000)),
-            "char_interval": max(0, min(char, 5000)),
+            "line_interval": int(round(line)) if abs(line - round(line)) < 1e-9
+            else round(line, 6),
+            "line_unit": line_unit,
+            "char_interval": int(round(char)) if abs(char - round(char)) < 1e-9
+            else round(char, 6),
+            "char_unit": char_unit,
             "newline": self._value_of(NEWLINE_CHOICES, self.v_nl.get(), "CRLF"),
             "send_method": self._value_of(METHOD_CHOICES, self.v_method.get(), "message"),
             "focus_mode": self.v_focus.get(),
@@ -450,7 +642,7 @@ class App(tk.Tk):
         self.font_btn = tkfont.Font(family=self.font_name, size=10, weight="bold")
         self.font_mono = tkfont.Font(family=self.mono_name, size=10)
 
-        self.title(APP_TITLE)
+        self.title(f"{APP_TITLE} {APP_VERSION}")
         self.geometry("1060x700")
         self.minsize(880, 560)
         self.configure(bg=BG)
@@ -477,8 +669,19 @@ class App(tk.Tk):
         self._drag_overlay = None
         self.display_mode = self.cfg.get("display_mode", MODE_SPLIT)
         self.pane_frames = []
+        try:
+            self._left_width = max(MIN_LEFT_W, int(self.cfg.get("left_width", DEFAULT_LEFT_W)))
+        except (TypeError, ValueError):
+            self._left_width = DEFAULT_LEFT_W
+        self._applied_left_w = None
+        self._sash_dragging = False
+        self._sash_start_x = 0
+        self._sash_start_left = self._left_width
+        self._sash_start_center = 0
 
         self._build_ui()
+        self.bind("<Configure>", self._on_root_configure, add="+")
+        self._apply_left_width()
         self._bind_shortcuts()
         self._set_window_icon()
         self._apply_topmost()
@@ -494,29 +697,33 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
-        self.columnconfigure(0, weight=0, minsize=252)
-        self.columnconfigure(1, weight=1, minsize=320)
-        self.columnconfigure(2, weight=0, minsize=106)
+        self.columnconfigure(0, weight=0, minsize=self._left_width + LEFT_PAD_X)
+        self.columnconfigure(1, weight=0, minsize=SASH_W)
+        self.columnconfigure(2, weight=1, minsize=MIN_CENTER_W)
+        self.columnconfigure(3, weight=0, minsize=106)
         self.rowconfigure(2, weight=1)
 
         # ---- 顶部状态条 --------------------------------------------------
         top = tk.Frame(self, bg=PANEL, bd=1, relief="solid", height=38)
-        top.grid(row=0, column=0, columnspan=2, sticky="nsew", padx=(8, 4), pady=(8, 0))
+        top.grid(row=0, column=0, columnspan=3, sticky="nsew", padx=(8, 4), pady=(8, 0))
         top.grid_propagate(False)
-        top.columnconfigure(1, weight=1)
+        top.columnconfigure(2, weight=1)
+        self.version_label = tk.Label(top, text=APP_VERSION, bg=PANEL, fg=GREY,
+                                      font=self.font_small, anchor="w")
+        self.version_label.grid(row=0, column=0, sticky="w", padx=(8, 4), pady=8)
         self.target_badge = tk.Label(top, text="目标：cmd0", bg=ACCENT, fg="white",
                                      font=self.font_small, padx=8, pady=2)
-        self.target_badge.grid(row=0, column=0, sticky="w", padx=(8, 6), pady=8)
+        self.target_badge.grid(row=0, column=1, sticky="w", padx=(0, 6), pady=8)
         self.status_var = tk.StringVar(value="就绪 · 点击 open 打开命令文件")
         tk.Label(top, textvariable=self.status_var, bg=PANEL, fg=TXT, font=self.font,
-                 anchor="w").grid(row=0, column=1, sticky="ew", padx=(0, 8))
+                 anchor="w").grid(row=0, column=2, sticky="ew", padx=(0, 8))
         self.btn_mode = tk.Button(top, text="拆分", font=self.font_small, width=6,
                                   command=self.on_toggle_mode)
-        self.btn_mode.grid(row=0, column=2, sticky="e", padx=(0, 8))
+        self.btn_mode.grid(row=0, column=3, sticky="e", padx=(0, 8))
 
         # ---- 文件路径行（可下拉查看最近打开的文件）------------------------
         bar = tk.Frame(self, bg=BG)
-        bar.grid(row=1, column=0, columnspan=2, sticky="ew", padx=(8, 4), pady=(6, 0))
+        bar.grid(row=1, column=0, columnspan=3, sticky="ew", padx=(8, 4), pady=(6, 0))
         bar.columnconfigure(0, weight=1)
         self.path_var = tk.StringVar()
         self.path_entry = ttk.Combobox(bar, textvariable=self.path_var, font=self.font_mono,
@@ -531,9 +738,11 @@ class App(tk.Tk):
 
         # ---- 左侧：uart 列表 + 注释定位 ----------------------------------
         left = tk.Frame(self, bg=PANEL, bd=1, relief="solid")
-        left.grid(row=2, column=0, sticky="nsew", padx=(8, 0), pady=8)
+        left.grid(row=2, column=0, sticky="nsew", padx=(LEFT_PAD_X, 0), pady=8)
+        left.grid_propagate(False)
         left.rowconfigure(2, weight=1)
         left.columnconfigure(0, weight=1)
+        self.left_panel = left
 
         self.uart_list = tk.Listbox(left, height=PANE_COUNT, font=self.font, bd=0,
                                     relief="flat",
@@ -551,7 +760,7 @@ class App(tk.Tk):
         cbox.grid(row=2, column=0, sticky="nsew")
         cbox.rowconfigure(1, weight=1)
         cbox.columnconfigure(0, weight=1)
-        tk.Label(cbox, text="注释 / 定位（双击跳转，点 ▶ 展开）", bg=PANEL, fg=GREY,
+        tk.Label(cbox, text="注释 / 定位（# 一级 · ## 二级 · ▶ 展开）", bg=PANEL, fg=GREY,
                  font=self.font_small, anchor="w").grid(row=0, column=0, columnspan=2,
                                                         sticky="ew", padx=6, pady=(2, 0))
         style = ttk.Style(self)
@@ -574,12 +783,29 @@ class App(tk.Tk):
         self.comment_tree.bind("<ButtonRelease-1>", self._remember_open_state)
         self.comment_tree.tag_configure("group", foreground=ACCENT_DARK,
                                         background="#eef3fd", font=self.font_bold)
+        self.comment_tree.tag_configure("group_deep", foreground="#174ea6",
+                                        background="#f5f8fe", font=self.font_bold)
         self.comment_tree.tag_configure("item", foreground=GREY)
+
+        # ---- 可拖动的左右分隔条 ------------------------------------------
+        self.sash = tk.Frame(self, bg=BG, width=SASH_W, cursor="sb_h_double_arrow")
+        self.sash.grid(row=2, column=1, sticky="ns", pady=8)
+        self.sash.grid_propagate(False)
+        self.sash_line = tk.Frame(self.sash, bg=LINE, width=1)
+        self.sash_line.place(relx=0.5, rely=0.5, anchor="center", relwidth=0, width=1,
+                             relheight=0.92)
+        self.sash.bind("<ButtonPress-1>", self._on_sash_press)
+        self.sash.bind("<B1-Motion>", self._on_sash_drag)
+        self.sash.bind("<ButtonRelease-1>", self._on_sash_release)
+        self.sash.bind("<Double-Button-1>", self._on_sash_reset)
+        self.sash.bind("<Enter>", lambda e: self.sash_line.configure(bg=ACCENT))
+        self.sash.bind("<Leave>", lambda e: self.sash_line.configure(
+            bg=ACCENT if self._sash_dragging else LINE))
 
         # ---- 中间：cmd0 ~ cmd4 -------------------------------------------
         self.paned = tk.PanedWindow(self, orient="vertical", bd=0, sashwidth=8,
                                     bg=BG, sashrelief="flat", showhandle=False)
-        self.paned.grid(row=2, column=1, sticky="nsew", padx=6, pady=8)
+        self.paned.grid(row=2, column=2, sticky="nsew", padx=(0, CENTER_PAD_R), pady=8)
         self.texts, self.headers, self.bind_labels = [], [], []
         self.pane_frames = []
         for i in range(PANE_COUNT):
@@ -629,8 +855,9 @@ class App(tk.Tk):
 
         # ---- 右侧：发送 / 圆圈 / 设置 ------------------------------------
         right = tk.Frame(self, bg=BG)
-        right.grid(row=0, column=2, rowspan=3, sticky="ns", padx=(2, 8), pady=(8, 8))
+        right.grid(row=0, column=3, rowspan=3, sticky="ns", padx=(2, 8), pady=(8, 8))
         right.rowconfigure(3, weight=1)
+        self.right_panel = right
 
         self.btn_send = tk.Button(right, text="发送", font=self.font_btn, width=6, height=2,
                                   bg=ACCENT, fg="white", activebackground=ACCENT_DARK,
@@ -660,6 +887,90 @@ class App(tk.Tk):
         self.btn_settings.grid(row=4, column=0, sticky="sew")
 
         self._update_circle_look()
+
+    # ------------------------------------------------- 左右分隔条（可拖动）
+    def _max_left_width(self):
+        """保证右侧脚本区至少保留 MIN_CENTER_W 时左侧栏允许的最大宽度。"""
+        win_w = self.winfo_width()
+        if win_w <= 1:
+            win_w = 1060
+        right_col = 106
+        try:
+            req = self.right_panel.winfo_reqwidth()
+            right_col = max(106, req + RIGHT_PAD_X)
+        except (AttributeError, tk.TclError):
+            pass
+        avail = win_w - LEFT_PAD_X - SASH_W - CENTER_PAD_R - right_col
+        return max(MIN_LEFT_W, avail - MIN_CENTER_W)
+
+    def _effective_left_width(self, width=None):
+        base = self._left_width if width is None else width
+        try:
+            base = int(round(float(base)))
+        except (TypeError, ValueError):
+            base = DEFAULT_LEFT_W
+        return max(MIN_LEFT_W, min(base, self._max_left_width()))
+
+    def _apply_left_width(self, width=None):
+        if width is not None:
+            self._left_width = max(MIN_LEFT_W, int(round(width)))
+        eff = self._effective_left_width()
+        if eff != self._applied_left_w:
+            self._applied_left_w = eff
+            self.columnconfigure(0, minsize=eff + LEFT_PAD_X)
+        return eff
+
+    def _on_root_configure(self, event):
+        if event.widget is not self or self._sash_dragging:
+            return
+        self._apply_left_width()
+
+    def _on_sash_press(self, event):
+        self._sash_dragging = True
+        self._sash_start_x = event.x_root
+        self._sash_start_left = max(1, self.left_panel.winfo_width())
+        self._sash_start_center = max(MIN_CENTER_W, self.paned.winfo_width())
+        self.sash_line.configure(bg=ACCENT)
+        return "break"
+
+    def _on_sash_drag(self, event):
+        if not self._sash_dragging:
+            return "break"
+        dx = event.x_root - self._sash_start_x
+        max_left = max(MIN_LEFT_W,
+                       self._sash_start_left + self._sash_start_center - MIN_CENTER_W)
+        target = max(MIN_LEFT_W, min(max_left, self._sash_start_left + dx))
+        self._apply_left_width(target)
+        return "break"
+
+    def _on_sash_release(self, event=None):
+        if not self._sash_dragging:
+            return "break"
+        self._sash_dragging = False
+        self._apply_left_width()
+        self._left_width = int(self._effective_left_width())
+        self.sash_line.configure(bg=ACCENT if self._pointer_over_sash() else LINE)
+        self.cfg["left_width"] = self._left_width
+        save_config(self.cfg)
+        return "break"
+
+    def _pointer_over_sash(self):
+        try:
+            px, py = self.winfo_pointerxy()
+            x0, y0 = self.sash.winfo_rootx(), self.sash.winfo_rooty()
+            return (x0 <= px <= x0 + self.sash.winfo_width()
+                    and y0 <= py <= y0 + self.sash.winfo_height())
+        except tk.TclError:
+            return False
+
+    def _on_sash_reset(self, event=None):
+        self._sash_dragging = False
+        self._apply_left_width(DEFAULT_LEFT_W)
+        self._left_width = int(self._effective_left_width())
+        self.cfg["left_width"] = self._left_width
+        save_config(self.cfg)
+        self.set_status(f"左侧栏宽度已恢复默认（{self._left_width}px）")
+        return "break"
 
     # ------------------------------------------------------------- 快捷键
     def _bind_shortcuts(self):
@@ -999,7 +1310,7 @@ class App(tk.Tk):
     def _update_title(self):
         name = os.path.basename(self.file_path) if self.file_path else "未命名"
         star = " *" if self.dirty else ""
-        self.title(f"{APP_TITLE} — {name}{star}")
+        self.title(f"{APP_TITLE} {APP_VERSION} — {name}{star}")
 
     def mark_dirty(self, *_):
         if not self.dirty:
@@ -1114,62 +1425,72 @@ class App(tk.Tk):
         return f"{prefix}  {text}"
 
     def refresh_comments(self):
-        """重建左侧注释树：#===xxx=== 作为可展开/收起的分组标题。"""
+        """重建左侧注释树：`#===` 一级、`##====` 二级… 支持多级展开/收起。"""
         self._refresh_job = None
         single = self.display_mode == MODE_SINGLE
-        groups, loose, flat = [], [], []
+        entries = []
         for i, txt in enumerate(self.texts):
             last = int(txt.index("end-1c").split(".")[0])
-            cur = None
             for ln in range(1, last + 1):
                 line = txt.get(f"{ln}.0", f"{ln}.end")
                 s = line.strip()
                 if s.startswith("#") and not DIR_RE.match(s):
                     txt.tag_add("comment", f"{ln}.0", f"{ln}.end")
-                    flat.append((i, ln, s))
-                    if GROUP_RE.match(s):
-                        cur = {"pane": i, "line": ln, "text": s, "items": []}
-                        groups.append(cur)
-                    elif cur is not None:
-                        cur["items"].append((i, ln, s))
-                    else:
-                        loose.append((i, ln, s))
+                    entries.append((i, ln, s))
                 else:
                     txt.tag_remove("comment", f"{ln}.0", f"{ln}.end")
+        roots, flat = build_comment_tree(entries)
         self.comment_items = flat
 
         tree = self.comment_tree
         idx = {}
-        tree.delete(*tree.get_children(""))
-        for pane, ln, text in loose:
-            iid = f"c{pane}_{ln}"
-            tree.insert("", "end", iid=iid, tags=("item",),
-                        text="  " + self._comment_label(pane, ln, text, single))
-            idx[iid] = (pane, ln)
-        for grp in groups:
-            gid = f"g{grp['pane']}_{grp['line']}"
-            count = len(grp["items"])
-            label = self._group_display(grp["text"]) + (f"  ({count})" if count else "")
-            tree.insert("", "end", iid=gid, tags=("group",), text=" " + label,
-                        open=gid not in self._collapsed_groups)
-            idx[gid] = (grp["pane"], grp["line"])
-            for pane, ln, text in grp["items"]:
-                cid = f"c{pane}_{ln}"
-                tree.insert(gid, "end", iid=cid, tags=("item",),
-                            text="   " + self._comment_label(pane, ln, text, single))
-                idx[cid] = (pane, ln)
+        try:
+            tree.delete(*tree.get_children(""))
+        except tk.TclError:
+            return
+
+        def insert_node(parent_iid, node):
+            pane, ln = node["pane"], node["line"]
+            if node["kind"] == "group":
+                iid = f"g{pane}_{ln}"
+                count = count_tree_items(node)
+                label = self._group_display(node["text"]) + \
+                    (f"  ({count})" if count else "")
+                tags = ("group",) if node["level"] <= 1 else ("group", "group_deep")
+                tree.insert(parent_iid, "end", iid=iid, tags=tags, text=" " + label,
+                            open=iid not in self._collapsed_groups)
+                idx[iid] = (pane, ln)
+                for child in node["children"]:
+                    insert_node(iid, child)
+            else:
+                iid = f"c{pane}_{ln}"
+                tree.insert(parent_iid, "end", iid=iid, tags=("item",),
+                            text="  " + self._comment_label(pane, ln, node["text"], single))
+                idx[iid] = (pane, ln)
+
+        for root in roots:
+            insert_node("", root)
         self._comment_index = idx
 
     def _remember_open_state(self, _event=None):
-        """记下哪些分组被收起来了，重建列表时保持状态。"""
+        """记下哪些分组（含多级子分组）被收起来了，重建列表时保持状态。"""
         tree = self.comment_tree
-        try:
-            self._collapsed_groups = {
-                iid for iid in tree.get_children("")
-                if tree.get_children(iid) and not tree.item(iid, "open")
-            }
-        except tk.TclError:
-            pass
+        collapsed = set()
+
+        def walk(parent):
+            try:
+                children = tree.get_children(parent)
+            except tk.TclError:
+                return
+            for iid in children:
+                sub = tree.get_children(iid)
+                if sub:
+                    if not bool(tree.item(iid, "open")):
+                        collapsed.add(iid)
+                    walk(iid)
+
+        walk("")
+        self._collapsed_groups = collapsed
 
     def _refresh_all_marks(self):
         for txt in self.texts:
@@ -1665,8 +1986,10 @@ class App(tk.Tk):
 
     def _send_worker(self, plan, self_hwnd=None):
         cfg = self.cfg
-        char_d = max(0, cfg["char_interval"]) / 1000.0
-        line_d = max(0, cfg["line_interval"]) / 1000.0
+        char_d = interval_to_ms(cfg.get("char_interval", 0),
+                                cfg.get("char_unit", "ms")) / 1000.0
+        line_d = interval_to_ms(cfg.get("line_interval", 0),
+                                cfg.get("line_unit", "ms")) / 1000.0
         nl = NEWLINE_MAP.get(cfg["newline"], "\r\n")
         method = cfg["send_method"]
         compat = bool(cfg.get("keydown_compat"))
@@ -1768,7 +2091,8 @@ class App(tk.Tk):
             top_txt = " · 窗口置顶" if self.cfg.get("always_on_top") else ""
             self.set_status(
                 f"设置已保存 · {mode_txt} · {focus_txt}{top_txt} · "
-                f"行间隔 {self.cfg['line_interval']}ms · 字符间隔 {self.cfg['char_interval']}ms")
+                f"行间隔 {format_interval(self.cfg['line_interval'], self.cfg.get('line_unit'))} · "
+                f"字符间隔 {format_interval(self.cfg['char_interval'], self.cfg.get('char_unit'))}")
 
     # ---------------------------------------------------------------- 退出
     def on_close(self):
