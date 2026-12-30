@@ -43,14 +43,16 @@ import queue
 import re
 import threading
 import time
+import webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, font as tkfont
 
 import winutil
 
 APP_NAME = "UartSender"
-APP_VERSION = "v1.1.0"
+APP_VERSION = "v1.3.0"
 APP_TITLE = "UartSender · 命令发送器"
+SOURCE_URL = "https://github.com/laicong86/UartSender"
 PANE_COUNT = 5
 CFG_VERSION = 2
 
@@ -175,10 +177,12 @@ def build_comment_tree(entries):
 
     entries: [(pane, lineno, text), ...]，按文档顺序（同一栏内按行号递增）。
     返回 (roots, flat)：roots 为顶层节点列表，每个节点含
-    kind(group/item)、pane、line、text、level、children。
+    kind(group/item)、pane、line、text、level、children、section_end_excl
+    （分组节点专属：下一个同级/更浅级标题的起始行号，None 表示到本栏末尾）。
 
     层级规则：
       * `#===` 为一级，`##====` 为二级，依此类推（# 的个数 = 层级，= 的个数不限）；
+      * 支持任意多级（界面为前 8 级提供不同配色，更深的继续嵌套）；
       * 子节点挂到最近的、层级更浅的上级下；
       * 找不到上级（例如一上来就是 `##===`）时作为顶层节点，不会丢；
       * 层级跳跃（一级下直接出现三级）时挂到最近的一级下。
@@ -196,17 +200,18 @@ def build_comment_tree(entries):
         m = GROUP_RE.match(s)
         if m:
             level = len(m.group(1))
-            # 只保留比当前层级浅的上级；同级/更深的旧标题先弹栈
+            # 只保留比当前层级浅的上级；同级/更深的旧标题先弹栈，
+            # 弹栈时记下它的区域截止行（当前新标题的起始行）
             while stack and stack[-1]["level"] >= level:
-                stack.pop()
+                stack.pop()["section_end_excl"] = ln
             node = {"kind": "group", "pane": pane, "line": ln, "text": s,
-                    "level": level, "children": []}
+                    "level": level, "children": [], "section_end_excl": None}
             parent = stack[-1] if stack else None
             (parent["children"] if parent else roots).append(node)
             stack.append(node)
         else:
             node = {"kind": "item", "pane": pane, "line": ln, "text": s,
-                    "level": 0, "children": []}
+                    "level": 0, "children": [], "section_end_excl": None}
             parent = stack[-1] if stack else None
             (parent["children"] if parent else roots).append(node)
     return roots, flat
@@ -225,12 +230,31 @@ def count_tree_items(node) -> int:
 BG = "#f4f5f7"
 PANEL = "#ffffff"
 LINE = "#c9ced6"
+SOFT_LINE = "#dce2ea"
 ACCENT = "#1a73e8"
 ACCENT_DARK = "#0b57d0"
+ACCENT_SOFT = "#e8f0fe"
+ACCENT_HOVER = "#d8e8ff"
+NEUTRAL_BTN = "#eef1f6"
+NEUTRAL_HOVER = "#e2e8f0"
+NEUTRAL_ACTIVE = "#d5dde9"
 OK_GREEN = "#188038"
 WARN = "#e8710a"
 TXT = "#202124"
 GREY = "#5f6368"
+
+# 注释小标题最多单独区分的层级样式（结构上支持任意个 #，超过后复用最后一级配色）
+MAX_TITLE_LEVELS = 8
+TITLE_LEVEL_STYLES = [
+    ("#0b57d0", "#e8f0fe"),   # 1 蓝
+    ("#00695c", "#e3f5f2"),   # 2 青
+    ("#6a3ab2", "#f1eafb"),   # 3 紫
+    ("#a15c00", "#fff3e0"),   # 4 橙
+    ("#1e7b34", "#e8f5e9"),   # 5 绿
+    ("#9c2f6e", "#fbeaf4"),   # 6 玫红
+    ("#34526b", "#eaf1f7"),   # 7 蓝灰
+    ("#4a4f57", "#f0f2f5"),   # 8 灰
+]
 
 
 # --------------------------------------------------------------------------- #
@@ -372,6 +396,244 @@ def pick_font(root, candidates, fallback="TkDefaultFont"):
 
 
 # --------------------------------------------------------------------------- #
+# 圆角控件（Canvas 绘制，纯标准库）
+# --------------------------------------------------------------------------- #
+def _round_polygon(cv, x1, y1, x2, y2, radius, fill):
+    r = max(0.0, min(float(radius), (x2 - x1) / 2.0, (y2 - y1) / 2.0))
+    if r <= 0.5:
+        cv.create_rectangle(x1, y1, x2, y2, fill=fill, outline=fill)
+        return
+    pts = [
+        x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+        x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+        x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+    ]
+    cv.create_polygon(pts, fill=fill, outline=fill, smooth=True, splinesteps=24)
+
+
+def draw_round_box(cv, x1, y1, x2, y2, radius, fill, border=None, border_w=1):
+    if border:
+        _round_polygon(cv, x1, y1, x2, y2, radius, border)
+        bw = max(1, int(border_w))
+        _round_polygon(cv, x1 + bw, y1 + bw, x2 - bw, y2 - bw,
+                       max(0, radius - bw), fill)
+    else:
+        _round_polygon(cv, x1, y1, x2, y2, radius, fill)
+
+
+class RoundedFrame(tk.Frame):
+    """外观是圆角卡片、内部仍可正常 grid/pack 子控件的容器（用 .body 装内容）。"""
+
+    def __init__(self, parent, fill=PANEL, outer=BG, radius=12, inset=4,
+                 border=SOFT_LINE, **kw):
+        super().__init__(parent, bg=outer, bd=0, highlightthickness=0, **kw)
+        self._fill = fill
+        self._outer = outer
+        self._radius = radius
+        self._inset = inset
+        self._border = border
+        self._cv = tk.Canvas(self, bg=outer, highlightthickness=0, bd=0)
+        self._cv.place(x=0, y=0, relwidth=1, relheight=1)
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
+        self.body = tk.Frame(self, bg=fill, bd=0, highlightthickness=0)
+        self.body.grid(row=0, column=0, sticky="nsew", padx=inset, pady=inset)
+        self.bind("<Configure>", self._redraw, add="+")
+        self._cv.bind("<Configure>", self._redraw, add="+")
+
+    def _redraw(self, _event=None):
+        try:
+            w, h = self.winfo_width(), self.winfo_height()
+            if w < 2 or h < 2:
+                return
+            self._cv.delete("all")
+            draw_round_box(self._cv, 0, 0, w - 1, h - 1, self._radius,
+                           self._fill, self._border, 1)
+        except tk.TclError:
+            pass
+
+
+class RoundedButton(tk.Canvas):
+    """圆角按钮，兼容老代码里 btn.configure(text=..., bg=..., activebackground=...) 写法。"""
+
+    def __init__(self, parent, text="", command=None, font=None, bg=ACCENT,
+                 fg="white", hover_bg=None, active_bg=None, border=None,
+                 radius=13, padx=14, pady=6, width=None, height=None,
+                 parent_bg=None, **kw):
+        self._text = str(text)
+        self._command = command
+        self._font = font
+        self._fill = bg
+        self._fg = fg
+        self._hover_fill = hover_bg or active_bg or bg
+        self._active_fill = active_bg or hover_bg or bg
+        self._border = border
+        self._radius = radius
+        self._padx = padx
+        self._pady = pady
+        self._fixed_w = width
+        self._fixed_h = height
+        self._state = "normal"
+        self._pressed = False
+        self._hovered = False
+        self._ready = False
+        self._req_w, self._req_h = self._calc_size()
+        if parent_bg is None:
+            try:
+                parent_bg = parent.cget("bg")
+            except Exception:
+                parent_bg = BG
+        super().__init__(parent, bg=parent_bg, highlightthickness=0, bd=0,
+                         cursor="hand2", width=self._req_w, height=self._req_h, **kw)
+        self._ready = True
+        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self._redraw()
+
+    def _calc_size(self):
+        tw, th = 36, 16
+        font = self._font
+        if font is not None:
+            try:
+                if hasattr(font, "measure"):
+                    tw = font.measure(self._text)
+                    th = font.metrics("linespace")
+                else:
+                    f = tkfont.Font(font=font)
+                    tw = f.measure(self._text)
+                    th = f.metrics("linespace")
+            except Exception:
+                pass
+        w = self._fixed_w if self._fixed_w is not None else tw + 2 * self._padx
+        h = self._fixed_h if self._fixed_h is not None else th + 2 * self._pady
+        return max(int(w), 8), max(int(h), 8)
+
+    def configure(self, cnf=None, **kw):
+        if not getattr(self, "_ready", False):
+            return super().configure(cnf, **kw)
+        opts = {}
+        if isinstance(cnf, dict):
+            opts.update(cnf)
+        opts.update(kw)
+        redraw = False
+        size_changed = False
+        for key in list(opts):
+            val = opts[key]
+            if key == "text":
+                self._text = str(val)
+                opts.pop(key)
+                redraw = True
+                size_changed = True
+            elif key == "bg":
+                self._fill = val
+                opts.pop(key)
+                redraw = True
+            elif key == "activebackground":
+                self._active_fill = val
+                self._hover_fill = val
+                opts.pop(key)
+                redraw = True
+            elif key in ("fg", "foreground"):
+                self._fg = val
+                opts.pop(key)
+                redraw = True
+            elif key == "state":
+                self._state = str(val)
+                opts.pop(key)
+                redraw = True
+            elif key == "command":
+                self._command = val
+                opts.pop(key)
+            elif key == "font":
+                self._font = val
+                opts.pop(key)
+                redraw = True
+                size_changed = True
+        if size_changed:
+            nw, nh = self._calc_size()
+            if nw != self._req_w or nh != self._req_h:
+                self._req_w, self._req_h = nw, nh
+                super().configure(width=nw, height=nh)
+        res = super().configure(opts) if opts else None
+        if redraw:
+            self._redraw()
+        return res
+
+    config = configure
+
+    def cget(self, key):
+        if key == "text":
+            return self._text
+        if key == "state":
+            return self._state
+        if key == "bg":
+            return self._fill
+        return super().cget(key)
+
+    def invoke(self):
+        if self._state == "disabled":
+            return
+        cmd = self._command
+        if callable(cmd):
+            cmd()
+
+    def _on_press(self, _event=None):
+        if self._state == "disabled":
+            return "break"
+        self._pressed = True
+        self._redraw()
+        return "break"
+
+    def _on_release(self, event=None):
+        if not self._pressed:
+            return "break"
+        self._pressed = False
+        inside = True
+        if event is not None:
+            inside = 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height()
+        self._redraw()
+        if inside and self._state != "disabled":
+            self.invoke()
+        return "break"
+
+    def _on_enter(self, _event=None):
+        self._hovered = True
+        if self._state != "disabled":
+            self.configure(cursor="hand2")
+        self._redraw()
+
+    def _on_leave(self, _event=None):
+        self._hovered = False
+        self._pressed = False
+        self._redraw()
+
+    def _redraw(self):
+        if not getattr(self, "_ready", False):
+            return
+        try:
+            w, h = self.winfo_width(), self.winfo_height()
+            if w < 2 or h < 2:
+                w, h = self._req_w, self._req_h
+            self.delete("all")
+            fill, fg, border = self._fill, self._fg, self._border
+            if self._state == "disabled":
+                fill, fg, border = "#eef0f3", "#a3a8b0", SOFT_LINE
+            elif self._pressed:
+                fill = self._active_fill
+            elif self._hovered:
+                fill = self._hover_fill
+            draw_round_box(self, 0, 0, w - 1, h - 1, min(self._radius, h / 2.0),
+                           fill, border, 1)
+            self.create_text(w / 2.0, h / 2.0, text=self._text, fill=fg,
+                             font=self._font)
+        except tk.TclError:
+            pass
+
+
+# --------------------------------------------------------------------------- #
 # 设置窗口
 # --------------------------------------------------------------------------- #
 class SettingsDialog(tk.Toplevel):
@@ -478,13 +740,18 @@ class SettingsDialog(tk.Toplevel):
 
         btns = tk.Frame(body, bg=BG)
         btns.grid(row=row, column=0, columnspan=2, sticky="e", pady=(14, 0))
-        tk.Button(btns, text="恢复默认", width=9, font=master.font,
-                  command=self._reset).pack(side="left", padx=(0, 8))
-        tk.Button(btns, text="取消", width=8, font=master.font,
-                  command=self.destroy).pack(side="left", padx=(0, 8))
-        tk.Button(btns, text="确定", width=8, font=master.font, bg=ACCENT, fg="white",
-                  activebackground=ACCENT_DARK, activeforeground="white",
-                  command=self._ok).pack(side="left")
+        RoundedButton(btns, text="恢复默认", width=92, height=32, font=master.font,
+                      bg=NEUTRAL_BTN, fg=TXT, hover_bg=NEUTRAL_HOVER,
+                      active_bg=NEUTRAL_ACTIVE, border=SOFT_LINE, radius=11,
+                      parent_bg=BG, command=self._reset).pack(side="left", padx=(0, 8))
+        RoundedButton(btns, text="取消", width=78, height=32, font=master.font,
+                      bg=NEUTRAL_BTN, fg=TXT, hover_bg=NEUTRAL_HOVER,
+                      active_bg=NEUTRAL_ACTIVE, border=SOFT_LINE, radius=11,
+                      parent_bg=BG, command=self.destroy).pack(side="left", padx=(0, 8))
+        RoundedButton(btns, text="确定", width=78, height=32, font=master.font,
+                      bg=ACCENT, fg="white", hover_bg="#3b82f6",
+                      active_bg=ACCENT_DARK, radius=11,
+                      parent_bg=BG, command=self._ok).pack(side="left")
 
         self.bind("<Return>", lambda e: self._ok())
         self.bind("<Escape>", lambda e: self.destroy())
@@ -624,6 +891,113 @@ class SettingsDialog(tk.Toplevel):
 
 
 # --------------------------------------------------------------------------- #
+# 帮助窗口
+# --------------------------------------------------------------------------- #
+class HelpDialog(tk.Toplevel):
+    def __init__(self, master: "App"):
+        super().__init__(master)
+        self.app = master
+        self.title("帮助 · 使用技巧")
+        self.transient(master)
+        self.configure(bg=BG)
+        self.geometry("640x620")
+        self.minsize(520, 400)
+        self.font_h = tkfont.Font(family=master.font_name, size=10, weight="bold")
+
+        card = RoundedFrame(self, fill=PANEL, outer=BG, radius=14, inset=5,
+                            border=SOFT_LINE)
+        card.pack(fill="both", expand=True, padx=12, pady=12)
+        body = card.body
+        body.rowconfigure(1, weight=1)
+        body.columnconfigure(0, weight=1)
+
+        tk.Label(body, text="使用技巧", bg=PANEL, fg=TXT, font=self.font_h,
+                 anchor="w").grid(row=0, column=0, columnspan=2, sticky="w",
+                                  padx=(10, 10), pady=(8, 4))
+
+        wrap = tk.Frame(body, bg=PANEL)
+        wrap.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=(8, 6))
+        wrap.rowconfigure(0, weight=1)
+        wrap.columnconfigure(0, weight=1)
+        txt = tk.Text(wrap, wrap="char", bd=0, highlightthickness=0, bg=PANEL,
+                      fg=TXT, font=master.font_small, padx=8, pady=4, spacing1=1,
+                      spacing3=1, cursor="arrow", state="normal")
+        vsb = ttk.Scrollbar(wrap, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=vsb.set)
+        txt.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        txt.tag_configure("h", font=master.font_bold, foreground=ACCENT_DARK,
+                          spacing1=5, spacing3=1)
+        txt.tag_configure("body", font=master.font_small, foreground=TXT,
+                          lmargin1=4, lmargin2=14, spacing1=1, spacing3=1)
+        txt.tag_configure("link", font=master.font_small, foreground=ACCENT, underline=True)
+        self._fill_help_text(txt)
+        txt.configure(state="disabled")
+
+        bottom = tk.Frame(body, bg=PANEL)
+        bottom.grid(row=2, column=0, columnspan=2, sticky="ew", padx=(10, 10),
+                    pady=(8, 8))
+        bottom.columnconfigure(0, weight=1)
+        link = tk.Label(bottom, text=f"源码：{SOURCE_URL}", bg=PANEL, fg=ACCENT,
+                        font=master.font_small, cursor="hand2", anchor="w")
+        link.grid(row=0, column=0, sticky="w")
+        link.bind("<Button-1>", lambda e: self._open_source())
+        RoundedButton(bottom, text="打开源码", width=92, height=32, font=master.font,
+                      bg=ACCENT_SOFT, fg=ACCENT_DARK, hover_bg=ACCENT_HOVER,
+                      active_bg="#c5dcff", border="#c9dcfb", radius=11,
+                      parent_bg=PANEL, command=self._open_source).grid(
+            row=0, column=1, sticky="e", padx=(8, 8))
+        RoundedButton(bottom, text="关闭", width=78, height=32, font=master.font,
+                      bg=ACCENT, fg="white", hover_bg="#3b82f6",
+                      active_bg=ACCENT_DARK, radius=11, parent_bg=PANEL,
+                      command=self.destroy).grid(row=0, column=2, sticky="e")
+
+        self.bind("<Escape>", lambda e: self.destroy())
+        self._center(master)
+        self.grab_set()
+
+    def _open_source(self):
+        try:
+            webbrowser.open(SOURCE_URL)
+        except Exception:
+            pass
+
+    def _fill_help_text(self, txt):
+        sections = [
+            ("h", "文件格式\n"),
+            ("body",
+             "• ##>0~4 切换通道；# 注释不发送，空行跳过\n"
+             "• 小标题：# 个数定层级（#=== 一级、##==== 二级…）\n"),
+            ("h", "注释定位\n"),
+            ("body",
+             "• 双击小标题：展开并选中该标题的整段内容\n"
+             "• 双击注释：跳转到对应行；右上角按钮：全部展开 / 收起\n"),
+            ("h", "常用操作\n"),
+            ("body",
+             "• 选通道 → 拖右侧圆圈绑定窗口；右键圆圈 / 列表可选窗口或 MobaXterm 会话\n"
+             "• 点「发送」发当前行 / 选中行；Shift+点或 Ctrl+Shift+Enter 发整页\n"
+             "• 拖动中间分隔条调宽窄，双击恢复默认\n"),
+            ("h", "发送小贴士\n"),
+            ("body",
+             "• 行 / 字符间隔单位可选 ms 或 s，串口丢字就调大\n"
+             "• 终端类程序建议用「前台模拟键盘」或「临时 / 保持前台」焦点\n"
+             "• 行尾换行符可选 CRLF / CR / LF / 不发送\n"),
+            ("h", "快捷键\n"),
+            ("body",
+             "• Ctrl+O 打开　·　Ctrl+S 保存　·　Ctrl+Shift+S 另存为\n"
+             "• Ctrl+Enter 发送当前行　·　Ctrl+Shift+Enter 发整页\n"),
+        ]
+        for tag, content in sections:
+            txt.insert("end", content, tag)
+
+    def _center(self, master):
+        self.update_idletasks()
+        x = master.winfo_rootx() + max(0, (master.winfo_width() - self.winfo_width()) // 2)
+        y = master.winfo_rooty() + max(0, (master.winfo_height() - self.winfo_height()) // 4)
+        self.geometry(f"+{x}+{y}")
+
+
+# --------------------------------------------------------------------------- #
 # 主窗口
 # --------------------------------------------------------------------------- #
 class App(tk.Tk):
@@ -660,6 +1034,7 @@ class App(tk.Tk):
         self.slot = 0                            # uart 列表选中的槽位（圆圈绑定目标）
         self.comment_items = []
         self._comment_index = {}
+        self._comment_sections = {}
         self._collapsed_groups = set()
         self._updating_list = False
         self.sending = False
@@ -704,22 +1079,27 @@ class App(tk.Tk):
         self.rowconfigure(2, weight=1)
 
         # ---- 顶部状态条 --------------------------------------------------
-        top = tk.Frame(self, bg=PANEL, bd=1, relief="solid", height=38)
+        top = RoundedFrame(self, fill=PANEL, outer=BG, radius=13, inset=4,
+                           border=SOFT_LINE, height=40)
         top.grid(row=0, column=0, columnspan=3, sticky="nsew", padx=(8, 4), pady=(8, 0))
         top.grid_propagate(False)
-        top.columnconfigure(2, weight=1)
-        self.version_label = tk.Label(top, text=APP_VERSION, bg=PANEL, fg=GREY,
+        tb = top.body
+        tb.columnconfigure(2, weight=1)
+        self.version_label = tk.Label(tb, text=APP_VERSION, bg=PANEL, fg=GREY,
                                       font=self.font_small, anchor="w")
-        self.version_label.grid(row=0, column=0, sticky="w", padx=(8, 4), pady=8)
-        self.target_badge = tk.Label(top, text="目标：cmd0", bg=ACCENT, fg="white",
+        self.version_label.grid(row=0, column=0, sticky="w", padx=(6, 4), pady=4)
+        self.target_badge = tk.Label(tb, text="目标：cmd0", bg=ACCENT, fg="white",
                                      font=self.font_small, padx=8, pady=2)
-        self.target_badge.grid(row=0, column=1, sticky="w", padx=(0, 6), pady=8)
+        self.target_badge.grid(row=0, column=1, sticky="w", padx=(0, 6), pady=4)
         self.status_var = tk.StringVar(value="就绪 · 点击 open 打开命令文件")
-        tk.Label(top, textvariable=self.status_var, bg=PANEL, fg=TXT, font=self.font,
-                 anchor="w").grid(row=0, column=2, sticky="ew", padx=(0, 8))
-        self.btn_mode = tk.Button(top, text="拆分", font=self.font_small, width=6,
-                                  command=self.on_toggle_mode)
-        self.btn_mode.grid(row=0, column=3, sticky="e", padx=(0, 8))
+        tk.Label(tb, textvariable=self.status_var, bg=PANEL, fg=TXT, font=self.font,
+                 anchor="w").grid(row=0, column=2, sticky="ew", padx=(0, 6), pady=4)
+        self.btn_mode = RoundedButton(tb, text="拆分", font=self.font_small,
+                                      width=54, height=26, bg=ACCENT_SOFT, fg=ACCENT_DARK,
+                                      hover_bg=ACCENT_HOVER, active_bg="#c5dcff",
+                                      border="#c9dcfb", radius=9, parent_bg=PANEL,
+                                      command=self.on_toggle_mode)
+        self.btn_mode.grid(row=0, column=3, sticky="e", padx=(0, 2))
 
         # ---- 文件路径行（可下拉查看最近打开的文件）------------------------
         bar = tk.Frame(self, bg=BG)
@@ -732,37 +1112,51 @@ class App(tk.Tk):
         self.path_entry.bind("<Return>", self._on_path_enter)
         self.path_entry.bind("<<ComboboxSelected>>", self._on_recent_selected)
         self.path_entry.bind("<Button-3>", self._on_recent_menu)
-        self.btn_open = tk.Button(bar, text="open", width=8, font=self.font,
-                                  command=self.on_open)
+        self.btn_open = RoundedButton(bar, text="open", font=self.font,
+                                      width=66, height=28, bg=ACCENT_SOFT, fg=ACCENT_DARK,
+                                      hover_bg=ACCENT_HOVER, active_bg="#c5dcff",
+                                      border="#c9dcfb", radius=10, parent_bg=BG,
+                                      command=self.on_open)
         self.btn_open.grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
         # ---- 左侧：uart 列表 + 注释定位 ----------------------------------
-        left = tk.Frame(self, bg=PANEL, bd=1, relief="solid")
+        left = RoundedFrame(self, fill=PANEL, outer=BG, radius=13, inset=4,
+                            border=SOFT_LINE)
         left.grid(row=2, column=0, sticky="nsew", padx=(LEFT_PAD_X, 0), pady=8)
         left.grid_propagate(False)
-        left.rowconfigure(2, weight=1)
-        left.columnconfigure(0, weight=1)
+        left.body.rowconfigure(2, weight=1)
+        left.body.columnconfigure(0, weight=1)
         self.left_panel = left
+        lb = left.body
 
-        self.uart_list = tk.Listbox(left, height=PANE_COUNT, font=self.font, bd=0,
+        self.uart_list = tk.Listbox(lb, height=PANE_COUNT, font=self.font, bd=0,
                                     relief="flat",
                                     activestyle="none", exportselection=False,
                                     highlightthickness=0, bg=PANEL, fg=TXT,
                                     selectbackground="#dbeafe", selectforeground=TXT,
                                     justify="left")
-        self.uart_list.grid(row=0, column=0, sticky="ew", padx=2, pady=(4, 2))
+        self.uart_list.grid(row=0, column=0, sticky="ew", padx=(4, 4), pady=(4, 2))
         self.uart_list.bind("<<ListboxSelect>>", self._on_uart_select)
         self.uart_list.bind("<Double-Button-1>", self._on_uart_double)
         self.uart_list.bind("<Button-3>", self._on_uart_menu)
 
-        tk.Frame(left, height=1, bg=LINE).grid(row=1, column=0, sticky="ew", padx=6, pady=2)
-        cbox = tk.Frame(left, bg=PANEL)
+        tk.Frame(lb, height=1, bg=LINE).grid(row=1, column=0, sticky="ew", padx=8, pady=3)
+        cbox = tk.Frame(lb, bg=PANEL)
         cbox.grid(row=2, column=0, sticky="nsew")
         cbox.rowconfigure(1, weight=1)
         cbox.columnconfigure(0, weight=1)
-        tk.Label(cbox, text="注释 / 定位（# 一级 · ## 二级 · ▶ 展开）", bg=PANEL, fg=GREY,
-                 font=self.font_small, anchor="w").grid(row=0, column=0, columnspan=2,
-                                                        sticky="ew", padx=6, pady=(2, 0))
+        head_row = tk.Frame(cbox, bg=PANEL)
+        head_row.grid(row=0, column=0, columnspan=2, sticky="ew", padx=(4, 4), pady=(2, 2))
+        head_row.columnconfigure(0, weight=1)
+        tk.Label(head_row, text="注释 / 定位（# 分级）", bg=PANEL, fg=GREY,
+                 font=self.font_small, anchor="w").grid(row=0, column=0, sticky="w")
+        self.group_toggle_btn = RoundedButton(
+            head_row, text="展开", font=self.font_small, bg="#eef2f8", fg=GREY,
+            hover_bg="#e1e8f3", active_bg="#d4dfee", border=SOFT_LINE,
+            radius=7, padx=5, pady=1, height=20, parent_bg=PANEL,
+            command=self.toggle_all_groups)
+        self.group_toggle_btn.grid(row=0, column=1, sticky="e", padx=(4, 0))
+
         style = ttk.Style(self)
         try:
             style.layout("Comment.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
@@ -770,21 +1164,21 @@ class App(tk.Tk):
             pass
         style.configure("Comment.Treeview", background=PANEL, fieldbackground=PANEL,
                         foreground=GREY, borderwidth=0,
-                        rowheight=self.font_small.metrics("linespace") + 5)
+                        rowheight=self.font_small.metrics("linespace") + 6)
         style.map("Comment.Treeview", background=[("selected", "#dbeafe")],
                   foreground=[("selected", TXT)])
         self.comment_tree = ttk.Treeview(cbox, show="tree", selectmode="browse",
                                          style="Comment.Treeview")
-        self.comment_tree.grid(row=1, column=0, sticky="nsew", padx=(2, 0), pady=(0, 2))
+        self.comment_tree.grid(row=1, column=0, sticky="nsew", padx=(4, 0), pady=(0, 4))
         csb = ttk.Scrollbar(cbox, orient="vertical", command=self.comment_tree.yview)
         csb.grid(row=1, column=1, sticky="ns")
         self.comment_tree.configure(yscrollcommand=csb.set)
         self.comment_tree.bind("<Double-Button-1>", self._on_comment_double)
         self.comment_tree.bind("<ButtonRelease-1>", self._remember_open_state)
-        self.comment_tree.tag_configure("group", foreground=ACCENT_DARK,
-                                        background="#eef3fd", font=self.font_bold)
-        self.comment_tree.tag_configure("group_deep", foreground="#174ea6",
-                                        background="#f5f8fe", font=self.font_bold)
+        for lv in range(1, MAX_TITLE_LEVELS + 1):
+            fg, bg = TITLE_LEVEL_STYLES[(lv - 1) % len(TITLE_LEVEL_STYLES)]
+            self.comment_tree.tag_configure(f"group_l{lv}", foreground=fg,
+                                            background=bg, font=self.font_bold)
         self.comment_tree.tag_configure("item", foreground=GREY)
 
         # ---- 可拖动的左右分隔条 ------------------------------------------
@@ -809,32 +1203,34 @@ class App(tk.Tk):
         self.texts, self.headers, self.bind_labels = [], [], []
         self.pane_frames = []
         for i in range(PANE_COUNT):
-            frame = tk.Frame(self.paned, bg=PANEL, bd=1, relief="solid")
-            frame.rowconfigure(1, weight=1)
-            frame.columnconfigure(0, weight=1)
+            frame = RoundedFrame(self.paned, fill=PANEL, outer=BG, radius=12,
+                                 inset=4, border=SOFT_LINE)
+            fb = frame.body
+            fb.rowconfigure(1, weight=1)
+            fb.columnconfigure(0, weight=1)
             self.pane_frames.append(frame)
 
-            head = tk.Frame(frame, bg=PANEL)
-            head.grid(row=0, column=0, columnspan=2, sticky="ew")
+            head = tk.Frame(fb, bg=PANEL)
+            head.grid(row=0, column=0, columnspan=2, sticky="ew", padx=(2, 2))
             head.columnconfigure(1, weight=1)
             label = tk.Label(head, text=f"cmd {i}", bg=PANEL, fg=TXT, font=self.font_bold,
-                             anchor="w", padx=8)
+                             anchor="w", padx=6)
             label.grid(row=0, column=0, sticky="w", pady=2)
             bind_label = tk.Label(head, text="未绑定窗口", bg=PANEL, fg=GREY,
-                                  font=self.font_small, anchor="e", padx=8)
+                                  font=self.font_small, anchor="e", padx=6)
             bind_label.grid(row=0, column=1, sticky="e")
-            tk.Frame(frame, height=1, bg=LINE).grid(row=0, column=0, columnspan=2,
-                                                    sticky="sew")
+            tk.Frame(fb, height=1, bg=LINE).grid(row=0, column=0, columnspan=2,
+                                                 sticky="sew", padx=(2, 2))
 
-            txt = tk.Text(frame, font=self.font_mono, undo=True, wrap="none",
-                          bd=0, highlightthickness=0, bg="#ffffff", fg="#1f1f1f",
+            txt = tk.Text(fb, font=self.font_mono, undo=True, wrap="none",
+                          bd=0, highlightthickness=0, bg="#fbfcfe", fg="#1f1f1f",
                           insertbackground=ACCENT, selectbackground="#cfe3ff",
                           selectforeground="#000000", exportselection=False,
                           inactiveselectbackground="#cfe3ff",
                           padx=8, pady=4, spacing1=1, spacing3=1, tabs="4c")
-            txt.grid(row=1, column=0, sticky="nsew")
-            vsb = ttk.Scrollbar(frame, orient="vertical", command=txt.yview)
-            vsb.grid(row=1, column=1, sticky="ns")
+            txt.grid(row=1, column=0, sticky="nsew", padx=(2, 0), pady=(0, 2))
+            vsb = ttk.Scrollbar(fb, orient="vertical", command=txt.yview)
+            vsb.grid(row=1, column=1, sticky="ns", padx=(0, 2), pady=(0, 2))
             txt.configure(yscrollcommand=vsb.set)
             # 5 栏时省掉横向滚动条（太占高度），改成 Shift+滚轮 横向滚动
             txt.bind("<Shift-MouseWheel>", lambda e, t=txt: self._hscroll(t, e), add="+")
@@ -848,27 +1244,28 @@ class App(tk.Tk):
             txt.bind("<KeyRelease>", lambda e: self._schedule_comment_refresh(), add="+")
             txt.bind("<<Modified>>", self._on_text_modified, add="+")
 
-            self.paned.add(frame, minsize=52, stretch="always")
+            self.paned.add(frame, minsize=56, stretch="always")
             self.texts.append(txt)
             self.headers.append(label)
             self.bind_labels.append(bind_label)
 
-        # ---- 右侧：发送 / 圆圈 / 设置 ------------------------------------
+        # ---- 右侧：发送 / 圆圈 / 帮助 / 设置 --------------------------------
         right = tk.Frame(self, bg=BG)
         right.grid(row=0, column=3, rowspan=3, sticky="ns", padx=(2, 8), pady=(8, 8))
         right.rowconfigure(3, weight=1)
         self.right_panel = right
 
-        self.btn_send = tk.Button(right, text="发送", font=self.font_btn, width=6, height=2,
-                                  bg=ACCENT, fg="white", activebackground=ACCENT_DARK,
-                                  activeforeground="white", relief="raised", bd=1,
-                                  command=self.on_send)
-        self.btn_send.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        self.btn_send = RoundedButton(right, text="发送", font=self.font_btn,
+                                      width=78, height=48, radius=16,
+                                      bg=ACCENT, fg="white", hover_bg="#3b82f6",
+                                      active_bg=ACCENT_DARK, parent_bg=BG,
+                                      command=self.on_send)
+        self.btn_send.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         self.btn_send.bind("<Button-3>", self._on_send_menu)
         self.btn_send.bind("<Shift-Button-1>", lambda e: (self.on_send(whole=True), "break")[1])
 
         holder = tk.Frame(right, bg=BG)
-        holder.grid(row=1, column=0, pady=(12, 0))
+        holder.grid(row=1, column=0, pady=(10, 0))
         self.circle = tk.Canvas(holder, width=58, height=58, bg=BG, highlightthickness=0,
                                 cursor="hand2")
         self.circle.pack()
@@ -882,9 +1279,16 @@ class App(tk.Tk):
         tk.Label(right, text="拖到目标\n窗口松手", bg=BG, fg=GREY, font=self.font_small,
                  justify="center").grid(row=2, column=0, pady=(2, 0))
 
-        self.btn_settings = tk.Button(right, text="设置", font=self.font, width=6,
-                                      command=self.on_settings)
-        self.btn_settings.grid(row=4, column=0, sticky="sew")
+        self.btn_help = RoundedButton(right, text="帮助", font=self.font, width=78, height=32,
+                                      bg=ACCENT_SOFT, fg=ACCENT_DARK, hover_bg=ACCENT_HOVER,
+                                      active_bg="#c5dcff", border="#c9dcfb", radius=11,
+                                      parent_bg=BG, command=self.on_help)
+        self.btn_help.grid(row=4, column=0, sticky="ew", pady=(0, 6))
+        self.btn_settings = RoundedButton(right, text="设置", font=self.font, width=78, height=32,
+                                          bg=NEUTRAL_BTN, fg=TXT, hover_bg=NEUTRAL_HOVER,
+                                          active_bg=NEUTRAL_ACTIVE, border=SOFT_LINE,
+                                          radius=11, parent_bg=BG, command=self.on_settings)
+        self.btn_settings.grid(row=5, column=0, sticky="ew")
 
         self._update_circle_look()
 
@@ -1425,7 +1829,7 @@ class App(tk.Tk):
         return f"{prefix}  {text}"
 
     def refresh_comments(self):
-        """重建左侧注释树：`#===` 一级、`##====` 二级… 支持多级展开/收起。"""
+        """重建左侧注释树：按 # 个数分级（#=== 一级、##==== 二级、###=== 三级…）。"""
         self._refresh_job = None
         single = self.display_mode == MODE_SINGLE
         entries = []
@@ -1444,6 +1848,7 @@ class App(tk.Tk):
 
         tree = self.comment_tree
         idx = {}
+        sections = {}
         try:
             tree.delete(*tree.get_children(""))
         except tk.TclError:
@@ -1456,10 +1861,12 @@ class App(tk.Tk):
                 count = count_tree_items(node)
                 label = self._group_display(node["text"]) + \
                     (f"  ({count})" if count else "")
-                tags = ("group",) if node["level"] <= 1 else ("group", "group_deep")
-                tree.insert(parent_iid, "end", iid=iid, tags=tags, text=" " + label,
+                style_lv = min(max(1, int(node["level"])), MAX_TITLE_LEVELS)
+                tree.insert(parent_iid, "end", iid=iid, tags=(f"group_l{style_lv}",),
+                            text=" " + label,
                             open=iid not in self._collapsed_groups)
                 idx[iid] = (pane, ln)
+                sections[iid] = (pane, ln, node.get("section_end_excl"))
                 for child in node["children"]:
                     insert_node(iid, child)
             else:
@@ -1471,6 +1878,55 @@ class App(tk.Tk):
         for root in roots:
             insert_node("", root)
         self._comment_index = idx
+        self._comment_sections = sections
+        self._update_group_toggle()
+
+    def _iter_group_iids(self):
+        tree = self.comment_tree
+        out = []
+
+        def walk(parent):
+            try:
+                children = tree.get_children(parent)
+            except tk.TclError:
+                return
+            for iid in children:
+                sub = tree.get_children(iid)
+                if sub:
+                    out.append(iid)
+                    walk(iid)
+
+        walk("")
+        return out
+
+    def _update_group_toggle(self):
+        btn = getattr(self, "group_toggle_btn", None)
+        if btn is None:
+            return
+        try:
+            groups = self._iter_group_iids()
+            all_open = bool(groups) and all(
+                bool(self.comment_tree.item(iid, "open")) for iid in groups)
+            btn.configure(text="收起" if all_open else "展开",
+                          state="normal" if groups else "disabled")
+        except tk.TclError:
+            pass
+
+    def toggle_all_groups(self):
+        """右上角小按钮：一键展开 / 收起所有小标题。"""
+        tree = self.comment_tree
+        groups = self._iter_group_iids()
+        if not groups:
+            self.set_status("当前没有可展开的小标题")
+            self._update_group_toggle()
+            return
+        all_open = all(bool(tree.item(iid, "open")) for iid in groups)
+        new_open = not all_open
+        for iid in groups:
+            tree.item(iid, open=new_open)
+        self._remember_open_state()
+        self._update_group_toggle()
+        self.set_status("已展开所有小标题" if new_open else "已收起所有小标题")
 
     def _remember_open_state(self, _event=None):
         """记下哪些分组（含多级子分组）被收起来了，重建列表时保持状态。"""
@@ -1491,6 +1947,7 @@ class App(tk.Tk):
 
         walk("")
         self._collapsed_groups = collapsed
+        self._update_group_toggle()
 
     def _refresh_all_marks(self):
         for txt in self.texts:
@@ -1504,17 +1961,51 @@ class App(tk.Tk):
             iid = tree.focus()
         if not iid:
             return "break"
-        has_children = bool(tree.get_children(iid))
-        if has_children:
-            bbox = tree.bbox(iid)
-            # 点在文字上 → 展开/收起；点在小三角上交给 Treeview 自己的默认行为
-            if not bbox or event is None or event.x >= bbox[0]:
-                tree.item(iid, open=not bool(tree.item(iid, "open")))
-                self._remember_open_state()
+        # 小标题：双击展开 + 跳转到文本区并选中该标题覆盖的整段内容
+        if iid in getattr(self, "_comment_sections", {}):
+            tree.item(iid, open=True)
+            self._collapsed_groups.discard(iid)
+            self._remember_open_state()
+            pane, ln, end_excl = self._comment_sections[iid]
+            self.select_comment_section(pane, ln, end_excl)
+            return "break"
+        if bool(tree.get_children(iid)):
+            # 兼容没有区域信息的旧分组节点
+            tree.item(iid, open=True)
+            self._collapsed_groups.discard(iid)
+            self._remember_open_state()
+            pane, ln = self._comment_index.get(iid, (None, None))
+            if pane is not None:
+                self.select_comment_section(pane, ln, None)
             return "break"
         pane, ln = self._comment_index.get(iid, (None, None))
         if pane is not None:
             self.jump_to(pane, ln)
+        return "break"
+
+    def select_comment_section(self, pane, start_line, end_excl=None):
+        """跳转到标题起始行，并选中从该标题到下一个同级/更浅级标题前的整段文本。"""
+        pane = max(0, min(PANE_COUNT - 1, int(pane)))
+        self._set_pane(pane)
+        txt = self.texts[pane]
+        txt.focus_set()
+        last = int(txt.index("end-1c").split(".")[0])
+        if end_excl is None:
+            end_line = last
+        else:
+            end_line = max(start_line, min(last, int(end_excl) - 1))
+        txt.tag_remove("highlight", "1.0", "end")
+        txt.tag_remove("sel", "1.0", "end")
+        txt.tag_add("sel", f"{start_line}.0", f"{end_line}.end")
+        txt.mark_set("insert", f"{start_line}.0")
+        txt.see(f"{start_line}.0")
+        if end_line > start_line:
+            where = f"第 {start_line}~{end_line} 行"
+        else:
+            where = f"第 {start_line} 行"
+        if self.display_mode != MODE_SINGLE:
+            where = f"cmd{pane} {where}"
+        self.set_status(f"已展开小标题并选中 {where}")
         return "break"
 
     def jump_to(self, pane, lineno):
@@ -1643,6 +2134,8 @@ class App(tk.Tk):
         self.set_status(f"uart{self.slot} 已绑定窗口：{title}")
 
     def _pick_from_list(self):
+        self.set_status("正在扫描窗口 / MobaXterm 会话…")
+        self.update_idletasks()
         wins = winutil.list_windows()
         if not wins:
             messagebox.showinfo("选择窗口", "没有找到可用的窗口（或当前不是 Windows 系统）。")
@@ -1652,7 +2145,7 @@ class App(tk.Tk):
         dlg.transient(self)
         dlg.configure(bg=BG)
         dlg.geometry("560x360")
-        tk.Label(dlg, text="当前所有可见窗口（双击绑定）", bg=BG, fg=TXT,
+        tk.Label(dlg, text="当前所有窗口 / MobaXterm 各会话（双击绑定）", bg=BG, fg=TXT,
                  font=self.font).pack(anchor="w", padx=10, pady=(10, 4))
         frame = tk.Frame(dlg)
         frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
@@ -2001,20 +2494,63 @@ class App(tk.Tk):
         done = 0
         ok = True
         switched = False
+        # MobaXterm 多会话：记录原始标签页，发完按焦点设置切回
+        moba_orig = {}                 # root -> (原始激活的 CMoTTY 句柄或 None, 原标题)
+        moba_changed_roots = set()
+        moba_forced_focus = False
+        prev_fg = None
         try:
             for uart, lines in plan:
                 hwnd = self.bindings[uart]
                 if not hwnd:
                     ok = False
                     break
-                # ---- 焦点处理 ----
-                if (must_focus or focus_mode != FOCUS_NONE) and not winutil.is_foreground(hwnd):
-                    self.msgq.put(("status", f"切换到 uart{uart} 的窗口…"))
-                    if winutil.activate_window(hwnd):
-                        switched = True
-                        time.sleep(0.12)
-                    else:
-                        self.msgq.put(("status", "无法切换到目标窗口，尝试后台发送…"))
+                send_hwnd = hwnd
+                moba_root = winutil.moba_root(hwnd)
+                # ---- 焦点处理 / MobaXterm 会话标签切换 ----
+                if moba_root:
+                    if prev_fg is None:
+                        prev_fg = winutil.foreground_hwnd()
+                    if moba_root not in moba_orig:
+                        moba_orig[moba_root] = (winutil.moba_active_session(moba_root),
+                                                winutil.window_title(moba_root))
+                    send_hwnd = moba_root
+                    if winutil.moba_active_session(moba_root) != hwnd:
+                        self.msgq.put(("status", f"切换到 uart{uart} 的 MobaXterm 会话…"))
+                        if not winutil.is_foreground(moba_root):
+                            if winutil.activate_window(moba_root):
+                                switched = True
+                                moba_forced_focus = True
+                                time.sleep(0.12)
+                        ok_sw, _orig = winutil.moba_switch_to(hwnd)
+                        if ok_sw:
+                            moba_changed_roots.add(moba_root)
+                            time.sleep(0.06)
+                        else:
+                            # 没切到目标会话时绝不能往当前标签发，避免把命令发错会话
+                            orig_h, orig_t = moba_orig.get(moba_root, (None, ""))
+                            try:
+                                winutil.moba_restore_state(moba_root, orig_h, orig_t)
+                            except Exception:
+                                pass
+                            self.msgq.put(("status", "无法切换到目标 MobaXterm 会话，已中止发送"))
+                            ok = False
+                            break
+                    if (must_focus or focus_mode != FOCUS_NONE) and not winutil.is_foreground(moba_root):
+                        self.msgq.put(("status", f"切换到 uart{uart} 的窗口…"))
+                        if winutil.activate_window(moba_root):
+                            switched = True
+                            time.sleep(0.12)
+                        else:
+                            self.msgq.put(("status", "无法切换到目标窗口，尝试后台发送…"))
+                else:
+                    if (must_focus or focus_mode != FOCUS_NONE) and not winutil.is_foreground(hwnd):
+                        self.msgq.put(("status", f"切换到 uart{uart} 的窗口…"))
+                        if winutil.activate_window(hwnd):
+                            switched = True
+                            time.sleep(0.12)
+                        else:
+                            self.msgq.put(("status", "无法切换到目标窗口，尝试后台发送…"))
                 for line in lines:
                     if self.stop_flag.is_set():
                         ok = False
@@ -2024,9 +2560,9 @@ class App(tk.Tk):
                     self.msgq.put(("status", f"发送中 {done}/{total} · {head}{line[:48]}"))
                     text = line + nl
                     if method == "input":
-                        ok = winutil.type_text_input(hwnd, text, char_d, self.stop_flag)
+                        ok = winutil.type_text_input(send_hwnd, text, char_d, self.stop_flag)
                     else:
-                        ok = winutil.post_text(hwnd, text, char_d, self.stop_flag,
+                        ok = winutil.post_text(send_hwnd, text, char_d, self.stop_flag,
                                                keydown_compat=compat)
                     if not ok:
                         break
@@ -2039,10 +2575,21 @@ class App(tk.Tk):
             self.msgq.put(("status", f"发送异常：{exc}"))
             ok = False
         finally:
+            # 临时切换 / 不切换焦点模式：把 MobaXterm 切回原来的标签页
+            if moba_changed_roots and focus_mode != FOCUS_KEEP:
+                for root in moba_changed_roots:
+                    orig_hwnd, orig_title = moba_orig.get(root, (None, ""))
+                    try:
+                        winutil.moba_restore_state(root, orig_hwnd, orig_title)
+                    except Exception:
+                        pass
             # 临时切换模式：发完把焦点还给本程序
             if restore_after and switched and self_hwnd:
                 self.msgq.put(("status", "发送结束，切回本程序…"))
                 winutil.activate_window(self_hwnd)
+            elif moba_forced_focus and focus_mode == FOCUS_NONE and not restore_after:
+                if prev_fg and winutil.is_window(prev_fg):
+                    winutil.activate_window(prev_fg)
         targets = "、".join(f"uart{u}" for u, _ in plan)
         self.msgq.put(("done", (ok, total, targets)))
 
@@ -2066,6 +2613,11 @@ class App(tk.Tk):
             self.set_status(f"发送完成 · {total} 行 → {targets}")
         else:
             self.set_status(f"发送中止 · {targets} 已完成 {total} 行中的一部分")
+
+    # ---------------------------------------------------------------- 帮助
+    def on_help(self):
+        dlg = HelpDialog(self)
+        self.wait_window(dlg)
 
     # ---------------------------------------------------------------- 设置
     def on_settings(self):

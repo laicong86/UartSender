@@ -60,6 +60,24 @@ if not IS_WIN:  # pragma: no cover - 仅在非 Windows 上走这里
     def list_windows():
         return []
 
+    def foreground_hwnd():
+        return 0
+
+    def moba_root(hwnd):
+        return None
+
+    def moba_active_session(hwnd_or_root):
+        return None
+
+    def moba_switch_to(hwnd):
+        return False, None
+
+    def moba_restore_state(root, orig_hwnd, orig_title):
+        return False
+
+    def list_moba_sessions(root):
+        return []
+
     def post_text(hwnd, text, char_delay=0.0, stop=None, keydown_compat=False):
         return False
 
@@ -85,7 +103,13 @@ else:
     WM_CHAR = 0x0102
     SW_RESTORE = 9
     VK_RETURN = 0x0D
+    VK_CONTROL = 0x11
+    VK_SHIFT = 0x10
+    VK_TAB = 0x09
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    MOBA_TOP_CLASS = "TMobaXtermForm"
+    MOBA_SESSION_CLASS = "CMoTTY"
 
     KEYEVENTF_KEYUP = 0x0002
     KEYEVENTF_UNICODE = 0x0004
@@ -140,6 +164,10 @@ else:
     user32.WindowFromPoint.restype = wintypes.HWND
     user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
     user32.GetAncestor.restype = wintypes.HWND
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
     user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.GetWindowTextW.restype = ctypes.c_int
     user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
@@ -187,6 +215,8 @@ else:
     ]
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumChildWindows.restype = wintypes.BOOL
 
     # ------------------------------------------------------------------ 工具
     def enable_dpi_awareness():
@@ -233,19 +263,298 @@ else:
             pass
         return ""
 
-    def window_from_point(x, y, exclude_pid=None):
-        """返回屏幕坐标 (x, y) 处的顶层窗口信息 dict，失败返回 None。
+    # ---------------------------------------------------- MobaXterm 多会话
+    def _class_name(hwnd):
+        try:
+            buf = ctypes.create_unicode_buffer(256)
+            n = user32.GetClassNameW(hwnd, buf, 256)
+            return buf.value if n else ""
+        except Exception:
+            return ""
 
-        会跳过本程序自己的窗口（exclude_pid 通常是当前进程 pid）。
+    def _root_window(hwnd):
+        try:
+            if not hwnd:
+                return 0
+            return user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+        except Exception:
+            return hwnd
+
+    def foreground_hwnd():
+        try:
+            return user32.GetForegroundWindow() or 0
+        except Exception:
+            return 0
+
+    def _moba_is_form(root):
+        return bool(root) and _class_name(root) == MOBA_TOP_CLASS
+
+    def _moba_children(root):
+        children = []
+        if not root:
+            return children
+
+        def _cb(hwnd, _lp):
+            try:
+                if _class_name(hwnd) == MOBA_SESSION_CLASS:
+                    children.append(hwnd)
+            except Exception:
+                pass
+            return True
+
+        try:
+            user32.EnumChildWindows(root, WNDENUMPROC(_cb), 0)
+        except Exception:
+            pass
+        return children
+
+    def _moba_visible_child(root):
+        for h in _moba_children(root):
+            try:
+                if user32.IsWindowVisible(h):
+                    return h
+            except Exception:
+                pass
+        return None
+
+    def moba_root(hwnd):
+        """若 hwnd 是 MobaXterm 某会话的 CMoTTY 子窗口，返回其主窗口句柄，否则 None。"""
+        try:
+            if not hwnd or not user32.IsWindow(hwnd):
+                return None
+            if _class_name(hwnd) != MOBA_SESSION_CLASS:
+                return None
+            root = _root_window(hwnd)
+            if _moba_is_form(root):
+                return root
+        except Exception:
+            pass
+        return None
+
+    def moba_session_ancestor(hwnd, root):
+        cur = hwnd
+        while cur and cur != root:
+            if _class_name(cur) == MOBA_SESSION_CLASS:
+                return cur
+            try:
+                cur = user32.GetParent(cur)
+            except Exception:
+                break
+        return None
+
+    def moba_active_session(hwnd_or_root):
+        """返回 MobaXterm 当前激活标签对应的 CMoTTY 子窗口（当前是主页时为 None）。"""
+        root = hwnd_or_root
+        if not _moba_is_form(root):
+            root = moba_root(hwnd_or_root) or _root_window(hwnd_or_root)
+        if not _moba_is_form(root):
+            return None
+        return _moba_visible_child(root)
+
+    def _moba_signature(root):
+        active = _moba_visible_child(root)
+        return (active or 0, window_title(root))
+
+    def _moba_send_ctrl_tab():
+        try:
+            events = (INPUT * 4)(
+                INPUT(type=INPUT_KEYBOARD,
+                      u=_INPUTUNION(ki=KEYBDINPUT(VK_CONTROL, 0, 0, 0, 0))),
+                INPUT(type=INPUT_KEYBOARD,
+                      u=_INPUTUNION(ki=KEYBDINPUT(VK_TAB, 0, 0, 0, 0))),
+                INPUT(type=INPUT_KEYBOARD,
+                      u=_INPUTUNION(ki=KEYBDINPUT(VK_TAB, 0, KEYEVENTF_KEYUP, 0, 0))),
+                INPUT(type=INPUT_KEYBOARD,
+                      u=_INPUTUNION(ki=KEYBDINPUT(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0, 0))),
+            )
+            user32.SendInput(4, events, ctypes.sizeof(INPUT))
+            return True
+        except Exception:
+            return False
+
+    def _moba_cycle_once(root, prev_sig, timeout=0.8):
+        """按一次 Ctrl+Tab，等标签页真正切换后返回新状态。"""
+        if not is_foreground(root) and not activate_window(root):
+            return prev_sig
+        _moba_send_ctrl_tab()
+        deadline = time.time() + timeout
+        sig = prev_sig
+        while time.time() < deadline:
+            time.sleep(0.02)
+            sig = _moba_signature(root)
+            if sig != prev_sig:
+                # 等可见子窗口和标题都稳定下来，避免读到“新标签+旧标题”的中间态
+                stable = sig
+                settle_end = time.time() + 0.35
+                while time.time() < settle_end:
+                    time.sleep(0.03)
+                    now = _moba_signature(root)
+                    if now == stable:
+                        return now
+                    stable = now
+                return stable
+        return sig
+
+    def _moba_cycle_until(root, target_hwnd=None, target_title=None, max_steps=40):
+        for _ in range(max_steps):
+            active = _moba_visible_child(root)
+            if target_hwnd:
+                if active == target_hwnd:
+                    return True
+            else:
+                if active is None and (target_title is None or window_title(root) == target_title):
+                    return True
+            prev = _moba_signature(root)
+            nxt = _moba_cycle_once(root, prev)
+            if nxt == prev:
+                return False
+        return False
+
+    def moba_switch_to(hwnd):
+        """确保 MobaXterm 切换到指定会话标签页。
+
+        返回 (是否成功, 切换前激活的 CMoTTY 句柄或 None)。
+        """
+        root = moba_root(hwnd)
+        if not root:
+            return False, None
+        orig = _moba_visible_child(root)
+        try:
+            if user32.IsWindowVisible(hwnd):
+                return True, orig
+        except Exception:
+            return False, orig
+        if not is_foreground(root) and not activate_window(root):
+            return False, orig
+        if user32.IsWindowVisible(hwnd):
+            return True, orig
+        ok = _moba_cycle_until(root, target_hwnd=hwnd)
+        return ok, orig
+
+    def moba_restore_state(root, orig_hwnd, orig_title):
+        """恢复到切换前的 MobaXterm 标签页（orig_hwnd 为 None 表示主页等非会话标签）。"""
+        if not _moba_is_form(root) or not user32.IsWindow(root):
+            return False
+        active = _moba_visible_child(root)
+        if orig_hwnd:
+            try:
+                if not user32.IsWindow(orig_hwnd):
+                    return True
+            except Exception:
+                return True
+            if active == orig_hwnd:
+                return True
+        elif active is None and (not orig_title or window_title(root) == orig_title):
+            return True
+        if not is_foreground(root) and not activate_window(root):
+            return False
+        return _moba_cycle_until(root, target_hwnd=orig_hwnd or None,
+                                 target_title=orig_title or None)
+
+    def _moba_fallback_sessions(root, children, pid, exe):
+        active = _moba_visible_child(root)
+        title = window_title(root) or "MobaXterm"
+        result = []
+        for idx, h in enumerate(children):
+            if h == active and title and title != "MobaXterm":
+                name = title
+            else:
+                name = f"MobaXterm 会话 #{idx + 1}"
+            result.append({"hwnd": h, "title": f"{name} · MobaXterm", "pid": pid,
+                           "exe": exe, "root": root, "moba_session": True})
+        return result
+
+    def list_moba_sessions(root):
+        """列出 MobaXterm 所有会话标签，返回可绑定的 CMoTTY 子窗口条目。
+
+        每个会话是主窗口下的一个 CMoTTY 子窗口；通过 Ctrl+Tab 轮询一圈，
+        读主窗口标题得到各会话名称，最后切回原来的标签并把前台交还原窗口。
+        """
+        if not _moba_is_form(root):
+            return []
+        pid = _pid_of(root)
+        exe = _exe_of(pid)
+        children = _moba_children(root)
+        if not children:
+            return []
+
+        prev_fg = foreground_hwnd()
+        start = _moba_signature(root)
+        found = {}
+        order = []
+        if activate_window(root):
+            state = start
+            for _ in range(40):
+                active, title = state
+                if active and active not in found:
+                    found[active] = (title or "MobaXterm").strip()
+                    order.append(active)
+                nxt = _moba_cycle_once(root, state)
+                if nxt == state:
+                    break
+                state = nxt
+                if state == start:
+                    break
+            # 中途异常没回到起点时，尽量切回原标签
+            if state != start:
+                if start[0]:
+                    _moba_cycle_until(root, target_hwnd=start[0])
+                else:
+                    _moba_cycle_until(root, target_hwnd=None, target_title=start[1])
+        # 还原本程序/原窗口的前台
+        if prev_fg and prev_fg != root and user32.IsWindow(prev_fg):
+            try:
+                activate_window(prev_fg)
+            except Exception:
+                pass
+        if not found:
+            return _moba_fallback_sessions(root, children, pid, exe)
+
+        # 轮询过程中没被记录到的子窗口（异常情况）也补上，避免漏项
+        for idx, h in enumerate(children):
+            if h not in found:
+                found[h] = f"MobaXterm 会话 #{idx + 1}"
+                order.append(h)
+
+        seen = {}
+        result = []
+        for h in order:
+            base = found.get(h) or "MobaXterm 会话"
+            n = seen.get(base, 0) + 1
+            seen[base] = n
+            name = base if n == 1 else f"{base} ({n})"
+            result.append({"hwnd": h, "title": f"{name} · MobaXterm", "pid": pid,
+                           "exe": exe, "root": root, "moba_session": True})
+        return result
+
+    def window_from_point(x, y, exclude_pid=None):
+        """返回屏幕坐标 (x, y) 处的目标窗口信息 dict，失败返回 None。
+
+        普通窗口返回顶层窗口；MobaXterm 返回具体会话的 CMoTTY 子窗口，
+        这样多个 tab/session 可以分别绑定。会跳过本程序自己的窗口。
         """
         pt = wintypes.POINT(int(x), int(y))
         hwnd = user32.WindowFromPoint(pt)
         if not hwnd:
             return None
-        hwnd = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
-        pid = _pid_of(hwnd)
+        root = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+        pid = _pid_of(root)
         if exclude_pid is not None and pid == exclude_pid:
             return None
+        if _moba_is_form(root):
+            session = moba_session_ancestor(hwnd, root) or _moba_visible_child(root)
+            if session:
+                title = window_title(root) or "MobaXterm"
+                return {
+                    "hwnd": session,
+                    "title": f"{title} · MobaXterm",
+                    "pid": pid,
+                    "exe": _exe_of(pid),
+                    "root": root,
+                    "moba_session": True,
+                }
+            # 当前在主页等没有会话的标签：退回普通主窗口
+        hwnd = root
         title = window_title(hwnd)
         if not title:
             return None
@@ -313,26 +622,30 @@ else:
             return False
 
     def is_foreground(hwnd):
-        """目标窗口当前是不是前台活动窗口。"""
+        """目标窗口（或其所在的顶层窗口）当前是不是前台活动窗口。"""
         if not hwnd:
             return False
         try:
-            return user32.GetForegroundWindow() == hwnd
+            return user32.GetForegroundWindow() == _root_window(hwnd)
         except Exception:
             return False
 
     def activate_window(hwnd):
-        """把窗口切到前台并确保真的切过去了（带重试）。"""
+        """把窗口切到前台并确保真的切过去了（带重试）。
+
+        传入子窗口（如 MobaXterm 的 CMoTTY）时按其顶层窗口激活。
+        """
         try:
             if not hwnd:
                 return False
-            if user32.IsIconic(hwnd):
-                user32.ShowWindow(hwnd, SW_RESTORE)
-            if user32.GetForegroundWindow() == hwnd:
+            target = _root_window(hwnd)
+            if user32.IsIconic(target):
+                user32.ShowWindow(target, SW_RESTORE)
+            if user32.GetForegroundWindow() == target:
                 return True
 
             tid_me = kernel32.GetCurrentThreadId()
-            tid_tgt = user32.GetWindowThreadProcessId(hwnd, None)
+            tid_tgt = user32.GetWindowThreadProcessId(target, None)
             fg = user32.GetForegroundWindow()
             tid_fg = user32.GetWindowThreadProcessId(fg, None) if fg else 0
 
@@ -342,11 +655,11 @@ else:
                     if user32.AttachThreadInput(tid_me, tid, True):
                         attached.append(tid)
             try:
-                user32.BringWindowToTop(hwnd)
-                user32.SetForegroundWindow(hwnd)
+                user32.BringWindowToTop(target)
+                user32.SetForegroundWindow(target)
                 try:
-                    user32.SetActiveWindow(hwnd)
-                    user32.SetFocus(hwnd)
+                    user32.SetActiveWindow(target)
+                    user32.SetFocus(target)
                 except Exception:
                     pass
             finally:
@@ -354,23 +667,23 @@ else:
                     user32.AttachThreadInput(tid_me, tid, False)
 
             for _ in range(8):                       # 最多等 ~0.25s
-                if user32.GetForegroundWindow() == hwnd:
+                if user32.GetForegroundWindow() == target:
                     return True
                 time.sleep(0.03)
-                user32.SetForegroundWindow(hwnd)
+                user32.SetForegroundWindow(target)
             # 最后手段：系统级切换（对某些顽固窗口有效）
             try:
-                user32.SwitchToThisWindow(hwnd, True)
+                user32.SwitchToThisWindow(target, True)
                 time.sleep(0.05)
             except Exception:
                 pass
-            return bool(user32.GetForegroundWindow() == hwnd)
+            return bool(user32.GetForegroundWindow() == target)
         except Exception:
             return False
 
     def list_windows():
-        """枚举当前可见、带标题的顶层窗口。"""
-        result = []
+        """枚举当前可见窗口；MobaXterm 展开为每个 session/tab 一条。"""
+        tops = []
 
         def _cb(hwnd, _lparam):
             try:
@@ -382,12 +695,20 @@ else:
                 pid = _pid_of(hwnd)
                 if pid == os.getpid():
                     return True
-                result.append({"hwnd": hwnd, "title": title, "pid": pid, "exe": _exe_of(pid)})
+                tops.append({"hwnd": hwnd, "title": title, "pid": pid, "exe": _exe_of(pid)})
             except Exception:
                 pass
             return True
 
         user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        result = []
+        for top in tops:
+            if _moba_is_form(top["hwnd"]):
+                sessions = list_moba_sessions(top["hwnd"])
+                if sessions:
+                    result.extend(sessions)
+                    continue
+            result.append(top)
         result.sort(key=lambda w: w["title"].lower())
         return result
 
@@ -432,9 +753,9 @@ else:
     # ------------------------------------------------------------ 键盘模拟
     def _send_vk(vk):
         inp = (INPUT * 2)(
-            INPUT(type=INPUT_KEYBOARD, u=_INPUTUNION(ki=KEYBDINPUT(0, vk, 0, 0, 0))),
+            INPUT(type=INPUT_KEYBOARD, u=_INPUTUNION(ki=KEYBDINPUT(vk, 0, 0, 0, 0))),
             INPUT(type=INPUT_KEYBOARD,
-                  u=_INPUTUNION(ki=KEYBDINPUT(0, vk, KEYEVENTF_KEYUP, 0, 0))),
+                  u=_INPUTUNION(ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, 0))),
         )
         user32.SendInput(2, inp, ctypes.sizeof(INPUT))
 
